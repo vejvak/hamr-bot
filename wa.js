@@ -46,7 +46,7 @@ const fail = (msg) => {
   console.error(msg);
   client.destroy().finally(() => process.exit(1));
 };
-setTimeout(() => fail("Časový limit – WhatsApp se nepřipojil."), 5 * 60 * 1000);
+setTimeout(() => fail("Časový limit – WhatsApp se nepřipojil."), 15 * 60 * 1000);
 
 client.on("code", (code) => {
   console.log("\n==============================");
