@@ -1,0 +1,103 @@
+name: HAMR badminton
+
+on:
+  schedule:
+    # Časy jsou v UTC; skript si sám počká na přesný pražský čas (8:00 / 17:00 / 22:00).
+    - cron: "0 6 * * 1"     # pondělí  -> anketa v 8:00
+    - cron: "30 14 * * 2"   # úterý    -> vyhodnocení ankety v 17:00
+    - cron: "30 19 * * 2"   # úterý    -> rezervace ve 22:00 (středa za 15 dní)
+    - cron: "30 19 * * 3"   # středa   -> záložní pokus ve 22:00 (tatáž středa, za 14 dní)
+  # Ruční spuštění z mobilu: Actions -> HAMR badminton -> Run workflow
+  workflow_dispatch:
+    inputs:
+      task:
+        description: "Co udělat"
+        type: choice
+        default: "test rezervace (nic nerezervuje)"
+        options:
+          - "propojit WhatsApp (párovací kód)"
+          - "test rezervace (nic nerezervuje)"
+          - "test zprávy do skupiny"
+          - "test vyhodnocení (nic neruší)"
+          - "anketa hned"
+          - "vyhodnotit hned"
+          - "rezervovat hned"
+      date:
+        description: "Středa YYYY-MM-DD (prázdné = automaticky)"
+        required: false
+
+concurrency:
+  group: hamr-bot
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      HAMR_USER: ${{ secrets.HAMR_USER }}
+      HAMR_PASS: ${{ secrets.HAMR_PASS }}
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      WA_GROUP: ${{ secrets.WA_GROUP }}
+      WA_PHONE: ${{ secrets.WA_PHONE }}
+      MIN_DAYS_AHEAD: "14"
+      POLL_CLOSE: "17:00"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: pip install playwright && python -m playwright install --with-deps chromium
+      - run: npm install --omit=dev
+
+      # Přihlášení do WhatsAppu se uchovává mezi běhy v cache (soukromé pro tento repozitář)
+      - name: Obnovit WhatsApp session
+        uses: actions/cache/restore@v4
+        with:
+          path: .wwebjs_auth
+          key: wa-session-${{ github.run_id }}
+          restore-keys: wa-session-
+
+      - name: Spustit
+        env:
+          TASK: ${{ inputs.task }}
+          DATE: ${{ inputs.date }}
+          SCHED: ${{ github.event.schedule }}
+        run: |
+          D=""; if [ -n "$DATE" ]; then D="--date $DATE"; fi
+          case "$SCHED" in
+            "0 6 * * 1")   python hamr_bot.py poll ;;
+            "30 14 * * 2") python hamr_bot.py evaluate ;;
+            "30 19 * * 2"|"30 19 * * 3") python hamr_bot.py book ;;
+            *)
+              case "$TASK" in
+                propojit*)            node wa.js pair ;;
+                "test rezervace"*)    python hamr_bot.py book --dry-run --now $D ;;
+                "test zprávy"*)       node wa.js send "👋 Ahoj, tady badminton bot. Test funguje." ;;
+                "test vyhodnocení"*)  python hamr_bot.py evaluate --dry-run --now $D ;;
+                "anketa hned")        python hamr_bot.py poll --now $D ;;
+                "vyhodnotit hned")    python hamr_bot.py evaluate --now $D ;;
+                "rezervovat hned")    python hamr_bot.py book --now $D ;;
+              esac ;;
+          esac
+
+      - name: Uložit WhatsApp session
+        if: always() && hashFiles('.wwebjs_auth/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .wwebjs_auth
+          key: wa-session-${{ github.run_id }}
+
+      - name: Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hamr-log
+          path: |
+            hamr_bot.log
+            chyba.png
+            rezervace_dump.html
+          if-no-files-found: ignore
