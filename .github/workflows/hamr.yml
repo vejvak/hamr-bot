@@ -75,7 +75,7 @@ jobs:
             *)
               case "$TASK" in
                 propojit*)            node wa.js pair ;;
-                "test rezervace"*)    python hamr_bot.py book --dry-run --now $D ;;
+                "test rezervace"*)    RETRY_MINUTES=1 python hamr_bot.py book --dry-run --now --from 07:00 --to 08:30 $D ;;
                 "test zprávy"*)       node wa.js send "👋 Ahoj, tady badminton bot. Test funguje." ;;
                 "test vyhodnocení"*)  python hamr_bot.py evaluate --dry-run --now $D ;;
                 "anketa hned")        python hamr_bot.py poll --now $D ;;
