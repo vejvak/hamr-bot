@@ -21,6 +21,7 @@ on:
           - "anketa hned"
           - "vyhodnotit hned"
           - "rezervovat hned"
+          - "zrušit rezervaci"
       date:
         description: "Datum YYYY-MM-DD (prázdné = automaticky)"
         required: false
@@ -95,6 +96,7 @@ jobs:
                 "anketa hned")        python hamr_bot.py poll --now $D ;;
                 "vyhodnotit hned")    python hamr_bot.py evaluate --now $D ;;
                 "rezervovat hned")    python hamr_bot.py book --now $D $T ;;
+                "zrušit rezervaci")   python hamr_bot.py cancel --now $D $T ;;
               esac ;;
           esac
 
