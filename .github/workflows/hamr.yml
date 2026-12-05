@@ -3,8 +3,7 @@ name: HAMR badminton
 on:
   schedule:
     # Časy jsou v UTC; skript si sám počká na přesný pražský čas (8:00 / 17:00 / 22:00).
-    - cron: "0 6 * * 1"     # pondělí  -> anketa v 8:00
-    - cron: "30 14 * * 2"   # úterý    -> vyhodnocení ankety v 17:00
+    # (anketa a vyhodnocení přes WhatsApp jsou vypnuté)
     - cron: "30 19 * * 2"   # úterý    -> rezervace ve 22:00 (středa za 15 dní)
     - cron: "30 19 * * 3"   # středa   -> záložní pokus ve 22:00 (tatáž středa, za 14 dní)
   # Ruční spuštění z mobilu: Actions -> HAMR badminton -> Run workflow
@@ -38,7 +37,7 @@ jobs:
       HAMR_USER: ${{ secrets.HAMR_USER }}
       HAMR_PASS: ${{ secrets.HAMR_PASS }}
       NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
-      WA_GROUP: ${{ secrets.WA_GROUP }}
+      WA_GROUP: ""   # WhatsApp vypnutý (pro zapnutí sem dej secrets.WA_GROUP)
       WA_PHONE: ${{ secrets.WA_PHONE }}
       MIN_DAYS_AHEAD: "14"
       POLL_CLOSE: "17:00"
