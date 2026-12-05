@@ -196,21 +196,35 @@ def try_book_one(page, date: dt.date, t_from: str, t_to: str, dry_run: bool) -> 
         page.select_option(SEL_TIME_TO, label=t_to, timeout=5000)
     except Exception:
         log(f"V okně nejde vybrat konec {t_to} – souvislé volno už není. Zavírám okno.")
-        if page.locator(SEL_POPUP_CLOSE).count():
-            page.click(SEL_POPUP_CLOSE)
-            wait_postback(page)
+        close_popup(page)
         return "full"
-    wait_postback(page)
+    # změna „Čas do“ odešle stránku na server – počkat, až okno ukáže správný počet půlhodin
+    try:
+        page.wait_for_function(
+            r"""([sel, n]) => { const p = document.querySelector(sel);
+                 const m = p && p.innerText.match(/Rezervací:\s*(\d+)/);
+                 return !!m && Number(m[1]) === n; }""",
+            arg=[SEL_POPUP, len(slots)], timeout=30000)
+    except PWTimeout:
+        log("Okno se po změně času nepřepočítalo – zkusím znovu.")
+        close_popup(page)
+        return "error"
     popup_text = page.locator(SEL_POPUP).inner_text()
 
+    summary = " | ".join(l.strip() for l in popup_text.splitlines()
+                         if l.strip().startswith(("Datum:", "Čas od:", "Rezervací:")))
     if dry_run:
-        log("DRY-RUN: okno vyplněno, „Dokončit“ NEklikám. Obsah okna:\n" + popup_text)
-        if page.locator(SEL_POPUP_CLOSE).count():
-            page.click(SEL_POPUP_CLOSE)
-            wait_postback(page)
+        log("DRY-RUN: okno vyplněno, „Dokončit“ NEklikám. " + summary)
+        close_popup(page)
         return "ok"
 
+    log("Klikám „Dokončit“: " + summary)
     page.click(SEL_RESERVE)
+    # server rezervaci zpracovává 5–20 s; okno se po dokončení samo zavře – NEopouštět stránku dřív
+    try:
+        page.wait_for_selector(SEL_POPUP, state="hidden", timeout=90000)
+    except PWTimeout:
+        log("Okno se ani po 90 s nezavřelo.")
     wait_postback(page)
 
     # Ověření: denní limit u buněk musí klesnout o počet půlhodin
@@ -221,13 +235,19 @@ def try_book_one(page, date: dt.date, t_from: str, t_to: str, dry_run: bool) -> 
         log(f"Rezervace vytvořena (limit {limit} → {new_limit}).")
         return "ok"
 
-    # Pokud nějaká hláška zůstala na stránce, zalogujeme ji
-    try:
-        msg = page.locator(SEL_POPUP).inner_text(timeout=2000)
-        log("Rezervace se možná nepovedla. Hláška:\n" + msg[:800])
-    except Exception:
-        log("Rezervace se možná nepovedla (limit se nezměnil).")
+    log(f"Rezervace se nepovedla (limit {limit} → {new_limit}).")
+    close_popup(page)
     return "error"
+
+
+def close_popup(page) -> None:
+    """Zavře případně otevřené okno, aby neblokovalo další kliknutí."""
+    try:
+        if page.locator(SEL_POPUP).is_visible() and page.locator(SEL_POPUP_CLOSE).count():
+            page.click(SEL_POPUP_CLOSE, timeout=5000)
+            wait_postback(page)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------- rušení
@@ -266,20 +286,23 @@ def cancel_one(page, date: dt.date, t_from: str, dry_run: bool) -> bool:
     (HERE / "rezervace_dump.html").write_text(html, encoding="utf-8")  # pro ladění
 
     # najdi řádek s datem a časem a v něm ovládací prvek pro zrušení
+    tfrom_short = t_from.lstrip("0") if not t_from.startswith("00") else t_from  # "07:00" -> "7:00"
     handle = page.evaluate_handle(
         """([label, tfrom, words]) => {
             const re = new RegExp(words, 'i');
             const rows = [...document.querySelectorAll('[id$="tabReservations_pnlReservations"] tr')]
-                .filter(r => r.innerText.includes(label) && r.innerText.includes(tfrom));
+                .filter(r => r.innerText.includes(label) &&
+                             r.innerText.split(/\\s+/).includes(tfrom));
             for (const r of rows) {
+                const exact = r.querySelector('input[id$="ibCancelRes"]');
+                if (exact) return exact;
                 const els = [...r.querySelectorAll('a, input, button, img')];
-                const el = els.find(e => re.test([e.id, e.title, e.alt, e.value, e.textContent,
-                                                  e.getAttribute('href'), e.getAttribute('onclick')].join(' ')));
+                const el = els.find(e => re.test([e.id, e.title, e.alt, e.value].join(' ')));
                 if (el) return el;
             }
             return null;
         }""",
-        [label, t_from, CANCEL_WORDS],
+        [label, tfrom_short, CANCEL_WORDS],
     )
     el = handle.as_element()
     if not el:
@@ -290,16 +313,11 @@ def cancel_one(page, date: dt.date, t_from: str, dry_run: bool) -> bool:
         log(f"DRY-RUN: našel jsem tlačítko pro zrušení {label} {t_from}, neklikám.")
         return True
 
+    # klik vyvolá dotaz „Opravdu si přejete rezervaci zrušit?“ – potvrdí ho handler dialogů v main
     el.click()
     wait_postback(page)
-    # případné potvrzovací okno (dialogy prohlížeče přijímá handler v main)
-    for sel in ['[id$="btConfirmResRemove"]', 'input[value*="Ano" i]', 'a:has-text("Ano")',
-                'input[value*="Potvrdit" i]', 'a:has-text("Potvrdit")']:
-        loc = page.locator(sel).first
-        if loc.count() and loc.is_visible():
-            loc.click()
-            wait_postback(page)
-            break
+    time.sleep(5)  # server ruší rezervaci a obnovuje seznam
+    wait_postback(page)
 
     reload_grid(page)
     after = read_day(page, date) or []
@@ -490,7 +508,7 @@ def main() -> int:
     load_env(HERE / ".env")
 
     ap = argparse.ArgumentParser(description="HAMR Braník – rezervace badmintonu")
-    ap.add_argument("mode", nargs="?", default="book", choices=["book", "poll", "evaluate"],
+    ap.add_argument("mode", nargs="?", default="book", choices=["book", "poll", "evaluate", "cancel"],
                     help="book = rezervace (Út 22:00), poll = anketa (Po 8:00), "
                          "evaluate = vyhodnocení ankety (Út 17:00)")
     ap.add_argument("--date", help="Cílová středa YYYY-MM-DD (jinak se dopočítá)")
@@ -570,6 +588,16 @@ def main() -> int:
                     wa("send", f"❌ Na středu {date.day}.{date.month}. {args.t_from}–{args.t_to} "
                                f"se nepodařilo nic zarezervovat (obsazeno).")
                 rc = 0 if booked >= args.courts else 1
+            elif args.mode == "cancel":
+                login(page, os.environ["HAMR_USER"], os.environ["HAMR_PASS"])
+                open_grid(page)
+                done = sum(1 for _ in range(args.courts) if cancel_one(page, date, args.t_from, args.dry_run))
+                summary = f"Zrušeno {done}/{args.courts}: {date:%d.%m.%Y} od {args.t_from}"
+                if args.dry_run:
+                    summary = "[TEST] " + summary
+                log("=== " + summary + " ===")
+                notify("HAMR badminton", summary)
+                rc = 0 if done == args.courts else 1
             else:
                 run_evaluate(page, date, args.dry_run)
         except Exception as e:
