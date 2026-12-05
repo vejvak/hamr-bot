@@ -1,0 +1,9 @@
+{
+  "name": "hamr-bot",
+  "private": true,
+  "version": "1.0.0",
+  "description": "HAMR Braník badminton – WhatsApp část",
+  "dependencies": {
+    "whatsapp-web.js": "^1.34.0"
+  }
+}
