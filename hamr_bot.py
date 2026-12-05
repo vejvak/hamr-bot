@@ -392,6 +392,21 @@ def courts_word(n: int) -> str:
 DAY_SEEN = False  # byl cílový den v rozpisu vůbec otevřený?
 DIALOGS = {"n": 0}  # počet potvrzených dialogů prohlížeče
 
+def connect_retry(page, user, password, max_seconds: float) -> None:
+    """Přihlášení + rozpis; při výpadku serveru opakuje (max_seconds)."""
+    end = time.monotonic() + max_seconds
+    while True:
+        try:
+            login(page, user, password)
+            open_grid(page)
+            return
+        except Exception as e:
+            if time.monotonic() > end:
+                raise
+            log(f"Server neodpovídá ({type(e).__name__}) – zkusím se přihlásit znovu za 5 s.")
+            time.sleep(5)
+
+
 def run_book(page, date, t_from, t_to, courts, dry_run, wait_release: bool) -> int:
     release = os.environ.get("RELEASE_TIME", "22:00:00")
     retry_minutes = float(os.environ.get("RETRY_MINUTES", "15"))
@@ -406,51 +421,69 @@ def run_book(page, date, t_from, t_to, courts, dry_run, wait_release: bool) -> i
         if wait > 90:
             log(f"Čekám {wait - 90:.0f} s, pak se přihlásím (uvolnění v {release}) …")
             time.sleep(wait - 90)
-        login(page, user, password)
-        open_grid(page)
+        connect_retry(page, user, password, 60)
         if (t_release - dt.datetime.now(TZ)).total_seconds() > 25:
             time.sleep((t_release - dt.datetime.now(TZ)).total_seconds() - 20)
-            reload_grid(page)
+            try:
+                reload_grid(page)
+            except Exception as e:
+                log(f"Obnovení před 22:00 selhalo ({type(e).__name__}) – pokračuji.")
         while dt.datetime.now(TZ) < t_release:
             time.sleep(0.05)
     else:
-        login(page, user, password)
-        open_grid(page)
+        connect_retry(page, user, password, retry_minutes * 60)
 
-    # už máme z dřívějška? (např. úterní běh uspěl, teď běží středeční záložní)
-    cells = read_day(page, date) or []
+    # Kolik kurtů už máme, se před KAŽDÝM pokusem čte z HAMRu (denní limit), takže
+    # i když se rezervace dokončí až po vypršení čekání, bot nikdy nezarezervuje víc.
     slots_len = col_for(t_to) - col_for(t_from)
-    if cells:
-        used = int(os.environ.get("DAILY_LIMIT", "8")) - cells[col_for(t_from)][2]
-        already = used // slots_len
-        if already >= courts:
-            log(f"Na {date} už je zarezervováno {already} kurt(y) – nic nedělám.")
-            return -1
-        courts -= already
+    daily = int(os.environ.get("DAILY_LIMIT", "8"))
 
-    booked = 0
+    def have_now():
+        row = read_day(page, date) or []
+        return ((daily - row[col_for(t_from)][2]) // slots_len) if row else 0
+
+    try:
+        already = have_now()
+    except Exception:
+        already = 0
+    if already >= courts:
+        log(f"Na {date} už je zarezervováno {already} kurt(y) – nic nedělám.")
+        return -1
+
     global DAY_SEEN
     deadline = time.monotonic() + retry_minutes * 60
     first = True
-    while booked < courts and time.monotonic() < deadline:
-        if not first:
-            reload_grid(page)
-        first = False
-        row = read_day(page, date)
-        if row and any(c[1] > 0 for c in row):  # den je otevřený (někde volno)
-            DAY_SEEN = True
-        res = try_book_one(page, date, t_from, t_to, dry_run)
-        if res == "ok":
-            booked += 1
-            log(f"Hotovo {booked}/{courts}")
-            if dry_run:
+    have = already
+    dry_done = 0
+    while time.monotonic() < deadline:
+        try:
+            if not first:
+                reload_grid(page)
+            first = False
+            have = have_now()
+            if have >= courts or dry_done:
                 break
-            continue
-        if res == "limit":
-            log("Denní limit rezervací vyčerpán – končím.")
-            break
+            row = read_day(page, date)
+            if row and any(c[1] > 0 for c in row):  # den je otevřený (někde volno)
+                DAY_SEEN = True
+            res = try_book_one(page, date, t_from, t_to, dry_run)
+            if res == "ok":
+                if dry_run:
+                    dry_done = 1
+                log(f"Hotovo – kontroluji počet kurtů…")
+                continue
+            if res == "limit":
+                log("Denní limit rezervací vyčerpán – končím.")
+                break
+        except Exception as e:  # výpadek / pomalý server -> zkusit znovu
+            log(f"Chyba při pokusu ({type(e).__name__}: {str(e)[:150]}) – zkouším znovu.")
+            close_popup(page)
         time.sleep(poll_seconds)
-    return booked
+    try:
+        have = have_now() if not dry_run else dry_done
+    except Exception:
+        pass
+    return have if not dry_run else dry_done
 
 
 def run_evaluate(page, date, dry_run) -> None:
@@ -579,6 +612,8 @@ def main() -> int:
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=not args.headed)
         page = browser.new_page(locale="cs-CZ", timezone_id="Europe/Prague")
+        page.set_default_timeout(45000)
+        page.set_default_navigation_timeout(60000)
         def on_dialog(d):
             log(f"Dialog: {d.message}")
             DIALOGS["n"] += 1
