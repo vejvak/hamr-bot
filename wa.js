@@ -1,22 +1,16 @@
-// WhatsApp část bota (neoficiální knihovna whatsapp-web.js).
+// WhatsApp část bota – knihovna Baileys (přímé spojení, bez prohlížeče).
 //
-// Použití:
-//   node wa.js pair                 – první propojení účtu bota (párovací kód místo QR)
-//   node wa.js send "text"          – pošle zprávu do skupiny
-//   node wa.js poll "otázka"        – založí anketu ANO / NE
-//   node wa.js votes "otázka"       – vypíše JSON {"yes":n,"no":m,"yesNames":[...]}
+//   node wa.js pair            – propojení účtu bota (párovací kód)
+//   node wa.js send "text"     – zpráva do skupiny
+//   node wa.js poll "otázka"   – anketa ANO / NE
+//   node wa.js votes "otázka"  – JSON {"yes":n,"no":m,"yesNames":[...],"noNames":[...]}
 //
-// Nastavení přes proměnné prostředí (.env načte hamr_bot.py, nebo export ručně):
-//   WA_GROUP   – přesný název WhatsApp skupiny
-//   WA_PHONE   – číslo bota ve formátu 420xxxxxxxxx (jen pro "pair")
-//
-// Přihlášení se ukládá do složky .wwebjs_auth (NIKOMU neposílat, nenahrávat veřejně).
+// Proměnné: WA_GROUP (přesný název skupiny), WA_PHONE (420xxxxxxxxx, jen pro pair)
+// Přihlášení + uložené ankety/hlasy jsou ve složce .wwebjs_auth (cachuje ji GitHub).
 
 const fs = require("fs");
 const path = require("path");
-const { Client, LocalAuth, Poll } = require("whatsapp-web.js");
 
-// jednoduché načtení .env
 const envPath = path.join(__dirname, ".env");
 if (fs.existsSync(envPath)) {
   for (const line of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
@@ -26,97 +20,141 @@ if (fs.existsSync(envPath)) {
 }
 
 const [cmd, arg] = process.argv.slice(2);
-const GROUP = process.env.WA_GROUP;
+const GROUP = (process.env.WA_GROUP || "").trim();
+const AUTH = path.join(__dirname, ".wwebjs_auth");
+const STORE = path.join(AUTH, "polls.json");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const opts = {
-  authStrategy: new LocalAuth({ dataPath: path.join(__dirname, ".wwebjs_auth") }),
-  authTimeoutMs: 180000, userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", puppeteer: { headless: true, args: ["--no-sandbox", "--disable-setuid-sandbox"] },
+let B; // modul baileys
+const loadStore = () => {
+  try { return JSON.parse(fs.readFileSync(STORE, "utf8"), B.BufferJSON.reviver); }
+  catch { return { polls: {}, updates: {}, names: {} }; }
 };
-if (cmd === "pair") {
-  if (!process.env.WA_PHONE) {
-    console.error("Chybí WA_PHONE (např. 420777123456)");
-    process.exit(2);
-  }
-  fs.rmSync(path.join(__dirname, ".wwebjs_auth"), { recursive: true, force: true }); opts.pairWithPhoneNumber = { phoneNumber: process.env.WA_PHONE, showNotification: true };
-}
-const client = new Client(opts);
-
-const fail = (msg) => {
-  console.error(msg);
-  client.destroy().finally(() => process.exit(1));
+const saveStore = (s) => {
+  fs.mkdirSync(AUTH, { recursive: true });
+  fs.writeFileSync(STORE, JSON.stringify(s, B.BufferJSON.replacer));
 };
-setTimeout(() => fail("Časový limit – WhatsApp se nepřipojil."), 15 * 60 * 1000);
 
-client.on("code", (code) => {
-  console.log("\n==============================");
-  console.log(` PÁROVACÍ KÓD: ${code}`);
-  console.log("==============================");
-  console.log("V telefonu s číslem bota: WhatsApp → Propojená zařízení → Propojit zařízení →");
-  console.log("„Propojit pomocí telefonního čísla“ a zadej kód.\n");
-});
-client.on("qr", () => {
-  if (cmd !== "pair") fail("WhatsApp není propojený – spusť nejdřív: node wa.js pair");
-});
-client.on("auth_failure", (m) => fail("Přihlášení do WhatsAppu selhalo: " + m));
+function die(msg) { console.error(msg); process.exit(1); }
+setTimeout(() => die("Časový limit – WhatsApp se nepřipojil."), 15 * 60 * 1000);
 
-async function findGroup() {
-  if (!GROUP) throw new Error("Chybí WA_GROUP (název skupiny)");
-  const chats = await client.getChats();
-  const g = chats.find((c) => c.isGroup && c.name.trim() === GROUP.trim());
-  if (!g) throw new Error(`Skupina „${GROUP}“ nenalezena – je bot členem? Skupiny: ` +
-    chats.filter((c) => c.isGroup).map((c) => c.name).join(", "));
-  return g;
+async function connect({ pairing }) {
+  const { state, saveCreds } = await B.useMultiFileAuthState(AUTH);
+  if (!pairing && !state.creds.registered)
+    die("WhatsApp není propojený – spusť nejdřív propojení (node wa.js pair).");
+  const store = loadStore();
+  const logger = require("pino")({ level: "silent" });
+  let version;
+  try { ({ version } = await B.fetchLatestBaileysVersion()); } catch (_) {}
+
+  return new Promise((resolve) => {
+    const start = () => {
+      const sock = B.default({
+        auth: state, logger, version,
+        printQRInTerminal: false,
+        browser: B.Browsers ? B.Browsers.ubuntu("Chrome") : undefined,
+        markOnlineOnConnect: false,
+        syncFullHistory: false,
+        getMessage: async (key) => store.polls[key.id]?.message,
+      });
+      sock.ev.on("creds.update", saveCreds);
+
+      // jména hlasujících (pushName) a hlasy v anketách
+      sock.ev.on("messages.upsert", ({ messages }) => {
+        for (const m of messages) {
+          if (m.message?.pollUpdateMessage && m.pushName) {
+            const who = m.key.participant || m.key.remoteJid;
+            store.names[who] = m.pushName; saveStore(store);
+          }
+        }
+      });
+      sock.ev.on("messages.update", (updates) => {
+        for (const { key, update } of updates) {
+          if (update.pollUpdates && store.polls[key.id]) {
+            store.updates[key.id] = (store.updates[key.id] || []).concat(update.pollUpdates);
+            saveStore(store);
+          }
+        }
+      });
+
+      let asked = false;
+      sock.ev.on("connection.update", async (u) => {
+        const { connection, lastDisconnect } = u;
+        if (pairing && !asked && !sock.authState.creds.registered && (connection === "connecting" || u.qr)) {
+          asked = true;
+          await sleep(2000);
+          const phone = (process.env.WA_PHONE || "").replace(/\D/g, "");
+          if (!phone) die("Chybí WA_PHONE (např. 420777123456)");
+          const code = await sock.requestPairingCode(phone);
+          console.log("\n==============================");
+          console.log(` PÁROVACÍ KÓD: ${code}`);
+          console.log("==============================");
+          console.log("Telefon bota: WhatsApp → Propojená zařízení → Propojit zařízení →");
+          console.log("„Propojit pomocí telefonního čísla“ a zadej kód.\n");
+        }
+        if (connection === "open") resolve({ sock, store });
+        if (connection === "close") {
+          const code = lastDisconnect?.error?.output?.statusCode;
+          if (code === B.DisconnectReason.loggedOut) die("WhatsApp odhlásil bota – je potřeba znovu propojit.");
+          console.log(`Spojení přerušeno (${code}), připojuji znovu…`);
+          setTimeout(start, 2000); // mj. povinný restart po spárování (515)
+        }
+      });
+    };
+    start();
+  });
 }
 
-async function findPoll(chat, question) {
-  const msgs = await chat.fetchMessages({ limit: 200 });
-  const polls = msgs.filter((m) => m.type === "poll_creation" && m.fromMe &&
-    (m.pollName || m.body || "").trim() === question.trim());
-  return polls.pop();
+async function findGroup(sock) {
+  if (!GROUP) die("Chybí WA_GROUP (název skupiny)");
+  const groups = Object.values(await sock.groupFetchAllParticipating());
+  const g = groups.find((x) => (x.subject || "").trim() === GROUP);
+  if (!g) die(`Skupina „${GROUP}“ nenalezena. Bot je ve skupinách: ` + groups.map((x) => x.subject).join(", "));
+  return g.id;
 }
 
-client.on("ready", async () => {
+(async () => {
   try {
-    if (cmd === "pair") {
-      console.log("Propojeno. Session je uložená, bota teď přidej do skupiny.");
-      await sleep(5000);
-    } else if (cmd === "send") {
-      const g = await findGroup();
-      await g.sendMessage(arg);
-      console.log("Odesláno.");
-    } else if (cmd === "poll") {
-      const g = await findGroup();
-      await g.sendMessage(new Poll(arg, ["ANO", "NE"], { allowMultipleAnswers: false }));
-      console.log("Anketa založena.");
-    } else if (cmd === "votes") {
-      // dát čas, aby dorazily hlasy, které přišly, když byl bot offline
-      await sleep(Number(process.env.WA_SYNC_SECONDS || 30) * 1000);
-      const g = await findGroup();
-      const poll = await findPoll(g, arg);
-      if (!poll) throw new Error(`Anketa „${arg}“ nenalezena`);
-      const votes = await poll.getPollVotes();
-      const yesNames = [], noNames = [];
-      for (const v of votes) {
-        const opt = (v.selectedOptions || [])[0];
-        if (!opt) continue; // hlas vzatý zpět
-        let name = v.voter;
-        try {
-          const c = await client.getContactById(v.voter);
-          name = c.pushname || c.name || c.number || v.voter;
-        } catch (_) {}
-        (opt.name === "ANO" ? yesNames : noNames).push(name);
-      }
-      console.log(JSON.stringify({ yes: yesNames.length, no: noNames.length, yesNames, noNames }));
-    } else {
-      throw new Error("Neznámý příkaz: " + cmd);
-    }
-    await sleep(3000); // ať se zpráva stihne odeslat
-    await client.destroy();
-    process.exit(0);
+    B = require("@whiskeysockets/baileys");
   } catch (e) {
-    fail(String(e && e.message ? e.message : e));
+    die("Chybí knihovna Baileys (npm install).");
   }
-});
+  if (cmd === "pair") fs.rmSync(AUTH, { recursive: true, force: true }); // párovat načisto
 
-client.initialize();
+  const { sock, store } = await connect({ pairing: cmd === "pair" });
+
+  if (cmd === "pair") {
+    console.log("Propojeno ✅ – čekám na dokončení synchronizace…");
+    await sleep(20000);
+  } else if (cmd === "send") {
+    const jid = await findGroup(sock);
+    await sock.sendMessage(jid, { text: arg });
+    console.log("Odesláno.");
+  } else if (cmd === "poll") {
+    const jid = await findGroup(sock);
+    const sent = await sock.sendMessage(jid, { poll: { name: arg, values: ["ANO", "NE"], selectableCount: 1 } });
+    store.polls[sent.key.id] = { question: arg, key: sent.key, message: sent.message, at: Date.now() };
+    saveStore(store);
+    console.log("Anketa založena.");
+  } else if (cmd === "votes") {
+    // počkat, až dorazí hlasy, které přišly, když byl bot offline
+    await sleep(Number(process.env.WA_SYNC_SECONDS || 45) * 1000);
+    const s = loadStore();
+    const entry = Object.entries(s.polls).filter(([, p]) => p.question === arg)
+      .sort((a, b) => b[1].at - a[1].at)[0];
+    if (!entry) die(`Anketa „${arg}“ nenalezena (zakládal ji tento bot?).`);
+    const [id, poll] = entry;
+    const ups = (s.updates[id] || []).slice()
+      .sort((a, b) => Number(a.senderTimestampMs || 0) - Number(b.senderTimestampMs || 0));
+    const agg = B.getAggregateVotesInPollMessage({ message: poll.message, pollUpdates: ups });
+    const nm = (j) => s.names[j] || ("+" + String(j).split("@")[0].split(":")[0]);
+    const yes = (agg.find((o) => o.name === "ANO")?.voters || []).map(nm);
+    const no = (agg.find((o) => o.name === "NE")?.voters || []).map(nm);
+    console.log(JSON.stringify({ yes: yes.length, no: no.length, yesNames: yes, noNames: no }));
+  } else {
+    die("Neznámý příkaz: " + cmd);
+  }
+  await sleep(3000);
+  try { sock.end(undefined); } catch (_) {}
+  process.exit(0);
+})().catch((e) => die(String(e && e.message ? e.message : e)));
