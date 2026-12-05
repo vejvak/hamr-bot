@@ -38,7 +38,7 @@ if (cmd === "pair") {
     console.error("Chybí WA_PHONE (např. 420777123456)");
     process.exit(2);
   }
-  opts.pairWithPhoneNumber = { phoneNumber: process.env.WA_PHONE, showNotification: true };
+  fs.rmSync(path.join(__dirname, ".wwebjs_auth"), { recursive: true, force: true }); opts.pairWithPhoneNumber = { phoneNumber: process.env.WA_PHONE, showNotification: true };
 }
 const client = new Client(opts);
 
