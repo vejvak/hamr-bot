@@ -85,7 +85,8 @@ jobs:
           esac
 
       - name: Uložit WhatsApp session
-        if: always() && hashFiles('.wwebjs_auth/**') != ''
+        if: always()
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: .wwebjs_auth
