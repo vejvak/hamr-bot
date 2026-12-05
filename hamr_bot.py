@@ -313,10 +313,25 @@ def cancel_one(page, date: dt.date, t_from: str, dry_run: bool) -> bool:
         log(f"DRY-RUN: našel jsem tlačítko pro zrušení {label} {t_from}, neklikám.")
         return True
 
-    # klik vyvolá dotaz „Opravdu si přejete rezervaci zrušit?“ – potvrdí ho handler dialogů v main
+    # klik -> server (po pár s) pošle dotaz „Opravdu si přejete rezervaci zrušit?“ -> handler ho
+    # potvrdí -> server rezervaci zruší a obnoví seznam. Stránku NEopouštět, dokud řádek nezmizí.
+    seen = DIALOGS["n"]
     el.click()
-    wait_postback(page)
-    time.sleep(5)  # server ruší rezervaci a obnovuje seznam
+    t0 = time.monotonic()
+    while DIALOGS["n"] == seen and time.monotonic() - t0 < 45:
+        page.wait_for_timeout(250)
+    if DIALOGS["n"] == seen:
+        log("Potvrzovací dotaz nepřišel.")
+    try:
+        page.wait_for_function(
+            r"""([label, tfrom]) => {
+                const rows = [...document.querySelectorAll('[id$="tabReservations_pnlReservations"] tr')]
+                    .filter(r => r.innerText.includes(label) && r.innerText.split(/\s+/).includes(tfrom));
+                return rows.length === 0 || rows.every(r => !r.querySelector('input[id$="ibCancelRes"]'));
+            }""",
+            arg=[label, tfrom_short], timeout=60000)
+    except PWTimeout:
+        log("Rezervace ze seznamu nezmizela ani po 60 s.")
     wait_postback(page)
 
     reload_grid(page)
@@ -375,6 +390,7 @@ def courts_word(n: int) -> str:
 # ---------------------------------------------------------------- režimy
 
 DAY_SEEN = False  # byl cílový den v rozpisu vůbec otevřený?
+DIALOGS = {"n": 0}  # počet potvrzených dialogů prohlížeče
 
 def run_book(page, date, t_from, t_to, courts, dry_run, wait_release: bool) -> int:
     release = os.environ.get("RELEASE_TIME", "22:00:00")
@@ -563,7 +579,11 @@ def main() -> int:
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=not args.headed)
         page = browser.new_page(locale="cs-CZ", timezone_id="Europe/Prague")
-        page.on("dialog", lambda d: (log(f"Dialog: {d.message}"), d.accept()))
+        def on_dialog(d):
+            log(f"Dialog: {d.message}")
+            DIALOGS["n"] += 1
+            d.accept()
+        page.on("dialog", on_dialog)
         try:
             if args.mode == "book":
                 booked = run_book(page, date, args.t_from, args.t_to, args.courts,
