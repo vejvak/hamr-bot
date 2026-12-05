@@ -22,7 +22,16 @@ on:
           - "vyhodnotit hned"
           - "rezervovat hned"
       date:
-        description: "Středa YYYY-MM-DD (prázdné = automaticky)"
+        description: "Datum YYYY-MM-DD (prázdné = automaticky)"
+        required: false
+      time_from:
+        description: "Od (prázdné = 18:00)"
+        required: false
+      time_to:
+        description: "Do (prázdné = 19:30)"
+        required: false
+      courts:
+        description: "Počet kurtů (prázdné = 2)"
         required: false
 
 concurrency:
@@ -64,9 +73,15 @@ jobs:
         env:
           TASK: ${{ inputs.task }}
           DATE: ${{ inputs.date }}
+          TFROM: ${{ inputs.time_from }}
+          TTO: ${{ inputs.time_to }}
+          NCOURTS: ${{ inputs.courts }}
           SCHED: ${{ github.event.schedule }}
         run: |
           D=""; if [ -n "$DATE" ]; then D="--date $DATE"; fi
+          T=""; if [ -n "$TFROM" ]; then T="$T --from $TFROM"; fi
+          if [ -n "$TTO" ]; then T="$T --to $TTO"; fi
+          if [ -n "$NCOURTS" ]; then T="$T --courts $NCOURTS"; fi
           case "$SCHED" in
             "0 6 * * 1")   python hamr_bot.py poll ;;
             "30 14 * * 2") python hamr_bot.py evaluate ;;
@@ -79,7 +94,7 @@ jobs:
                 "test vyhodnocení"*)  python hamr_bot.py evaluate --dry-run --now $D ;;
                 "anketa hned")        python hamr_bot.py poll --now $D ;;
                 "vyhodnotit hned")    python hamr_bot.py evaluate --now $D ;;
-                "rezervovat hned")    python hamr_bot.py book --now $D ;;
+                "rezervovat hned")    python hamr_bot.py book --now $D $T ;;
               esac ;;
           esac
 
